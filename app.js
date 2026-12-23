@@ -1,327 +1,596 @@
-const $ = selector => document.querySelector(selector);
 
-const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({
-  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-}[char]));
+const $ = s => document.querySelector(s);
+
+const state = {
+  balance: null,
+  assets: [],
+  asset: null,
+  depositChain: 'BEP20',
+  search: '',
+  tab: 'Overview'
+};
+
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c =>
+  `&#${c.charCodeAt(0)};`
+);
 
 async function api(path, body) {
-  const options = body === undefined
-    ? { credentials: 'same-origin' }
-    : {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'content-type': 'application/json', 'x-icg': '1' },
-        body: JSON.stringify(body)
-      };
+  const r = await fetch('/app/' + path, body ? {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-icg': '1'
+    },
+    body: JSON.stringify(body)
+  } : {});
 
-  const response = await fetch('/app/' + path, options);
-  const data = await response.json().catch(() => ({ error: 'Unreadable server response' }));
+  const d = await r.json().catch(() => ({
+    error: 'Invalid server response'
+  }));
 
-  if (response.status === 401 && path !== 'login') {
+  if (r.status === 401) {
     login();
-    throw new Error('Your session expired. Please sign in again.');
+    throw new Error('Please sign in again');
   }
 
-  if (!response.ok) throw new Error(data.error || data.message || 'Request failed');
-  return data;
+  if (!r.ok) throw new Error(d.error || d.message || 'Request failed');
+  return d;
 }
 
-function formatValue(value) {
-  if (value === null || value === undefined) return '';
-  if (typeof value === 'object') return JSON.stringify(value);
-  return String(value);
+function money(v) {
+  return Number.isFinite(Number(v))
+    ? '$' + Number(v).toLocaleString('en-US', {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 6
+      })
+    : '$0.00';
 }
 
-function show(data) {
-  const list = Array.isArray(data) ? data : Object.values(data || {}).find(Array.isArray);
+function number(v) {
+  return Number(v || 0).toLocaleString('en-US', {
+    maximumFractionDigits: 10
+  });
+}
 
-  if (list) {
-    if (!list.length) return '<p class="muted">No records yet.</p>';
-    if (typeof list[0] !== 'object' || list[0] === null) {
-      return `<p>${list.map(esc).join(', ')}</p>`;
+function findArray(d) {
+  if (Array.isArray(d)) return d;
+  if (!d || typeof d !== 'object') return [];
+
+  for (const key of ['assets', 'balances', 'coins', 'wallets', 'items', 'data']) {
+    if (Array.isArray(d[key])) return d[key];
+    if (d[key] && typeof d[key] === 'object') {
+      const found = findArray(d[key]);
+      if (found.length) return found;
     }
-
-    const keys = Object.keys(list[0]);
-    return `<div class="table-wrap"><table><thead><tr>${keys.map(key => `<th>${esc(key)}</th>`).join('')}</tr></thead><tbody>${list.map(item => `<tr>${keys.map(key => `<td>${esc(formatValue(item[key]))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
   }
 
-  if (!data || typeof data !== 'object') return `<p>${esc(data)}</p>`;
-
-  return `<div class="table-wrap"><table><tbody>${Object.entries(data).map(([key, value]) => `<tr><th>${esc(key)}</th><td>${esc(formatValue(value))}</td></tr>`).join('')}</tbody></table></div>`;
+  return [];
 }
 
-async function load(element, path) {
-  element.innerHTML = '<p class="muted">Loading…</p>';
-  try {
-    element.innerHTML = show(await api(path));
-  } catch (error) {
-    element.innerHTML = `<p class="error">${esc(error.message)}</p>`;
+function normalizeAsset(x) {
+  return {
+    symbol: String(
+      x.symbol || x.coin || x.currency || x.token || x.asset || 'UNKNOWN'
+    ).toUpperCase(),
+
+    name: x.name || x.coinName || x.symbol || x.currency || 'Asset',
+
+    amount: Number(
+      x.amount ?? x.balance ?? x.available ?? x.quantity ?? 0
+    ),
+
+    price: Number(
+      x.price ?? x.usdPrice ?? x.currentPrice ?? 0
+    ),
+
+    usd: Number(
+      x.usdValue ?? x.valueUSD ?? x.totalUsd ??
+      x.usd ?? (
+        Number(x.amount ?? x.balance ?? 0) *
+        Number(x.price ?? x.usdPrice ?? 0)
+      )
+    ),
+
+    change: Number(
+      x.change24h ?? x.change ?? x.priceChangePercent ?? 0
+    ),
+
+    logo: x.logo || x.image || x.icon || ''
+  };
+}
+
+function getAssets(d) {
+  return findArray(d).map(normalizeAsset)
+    .filter(x => x.symbol !== 'UNKNOWN');
+}
+
+function logo(a) {
+  if (a.logo && /^https?:\/\//i.test(a.logo)) {
+    return `<img src="${esc(a.logo)}" alt="${esc(a.symbol)}">`;
   }
+
+  const icons = {
+    USDT: '₮', USDC: '$', BTC: '₿', ETH: 'Ξ',
+    BNB: '◆', TON: '💎', TRX: '△', SOL: '◎',
+    CGATE: 'C'
+  };
+
+  return `<span>${esc(icons[a.symbol] || a.symbol.slice(0, 1))}</span>`;
 }
 
-const card = (title, content = '') =>
-  `<article class="card"><h2>${title}</h2>${content}</article>`;
-
-const chainSelect = `
-  <label>Network
-    <select name="chain" required>
-      ${['BEP20', 'TRC20', 'ERC20', 'SOLANA', 'CNG20'].map(chain => `<option value="${chain}">${chain}</option>`).join('')}
-    </select>
-  </label>`;
-
-function login() {
-  $('#nav').innerHTML = '';
-  $('#view').innerHTML = `
-    <div class="login-shell">
-      <div class="login-logo">i</div>
-      <h1>Welcome back</h1>
-      <p class="muted">Sign in to your iCoinGate wallet dashboard.</p>
-      <form id="login-form" class="form">
-        <label>App password
-          <input type="password" name="password" placeholder="Enter app password" autocomplete="current-password" required>
-        </label>
-        <button class="primary" type="submit">Sign in</button>
-        <p id="login-error" class="error"></p>
-      </form>
+function assetRow(a) {
+  const change = a.change;
+  return `
+    <div class="asset-row" data-symbol="${esc(a.symbol)}">
+      <div class="asset-left">
+        <div class="coin-logo">${logo(a)}</div>
+        <div class="asset-info">
+          <strong>${esc(a.symbol)}</strong>
+          <small>
+            ${money(a.price)}
+            <span class="${change >= 0 ? 'positive' : 'negative'}">
+              ${change > 0 ? '+' : ''}${number(change)}%
+            </span>
+          </small>
+        </div>
+      </div>
+      <div class="asset-right">
+        <strong>${number(a.amount)}</strong>
+        <small>${money(a.usd)}</small>
+      </div>
     </div>`;
-  $('#login-form').onsubmit = async event => {
-    event.preventDefault();
-    const output = $('#login-error');
-    output.textContent = 'Signing in…';
+}
+
+function totalBalance() {
+  const d = state.balance || {};
+  const raw = d.totalUsd ?? d.totalBalanceUSD ??
+    d.total_balance_usd ?? d.usdBalance;
+
+  if (raw !== undefined) return Number(raw) || 0;
+
+  return state.assets.reduce((sum, a) => sum + a.usd, 0);
+}
+
+function cardAction(icon, label, page) {
+  return `
+    <button class="action" data-go="${page}">
+      <span>${icon}</span>
+      <small>${label}</small>
+    </button>`;
+}
+
+function shell(title, content) {
+  $('#view').innerHTML = `
+    <div class="page">
+      <h1>${title}</h1>
+      ${content}
+    </div>`;
+}
+
+function message(text) {
+  $('#view').innerHTML = `
+    <div class="page">
+      <button class="back-link" data-go="wallet">← Back</button>
+      <div class="notice">${esc(text)}</div>
+    </div>`;
+}
+
+async function refreshBalance() {
+  try {
+    state.balance = await api('balance');
+    state.assets = getAssets(state.balance);
+  } catch (e) {
+    if (e.message !== 'Please sign in again') console.error(e);
+  }
+}
+
+function walletPage() {
+  const total = totalBalance();
+
+  shell('Wallet', `
+    <div class="account">
+      <div class="avatar">IC</div>
+      <div>
+        <strong>iCoinGate Account</strong>
+        <small>Wallet Overview</small>
+      </div>
+    </div>
+
+    <div class="tabs">
+      ${['Overview', 'Funding', 'Trading'].map(t =>
+        `<button class="${state.tab === t ? 'selected' : ''}"
+          data-tab="${t}">${t}</button>`
+      ).join('')}
+    </div>
+
+    <section class="balance-box">
+      <div class="muted">Total balance <span>◉</span></div>
+      <div class="total">${money(total)}
+        <small>USD⌄</small>
+      </div>
+      <div class="actions">
+        ${cardAction('↑', 'Withdraw', 'withdraw')}
+        ${cardAction('↓', 'Deposit', 'deposit')}
+        ${cardAction('⟳', 'Swap', 'swap')}
+        ${cardAction('⇄', 'Transfer', 'transfer')}
+      </div>
+    </section>
+
+    <section class="assets-section">
+      <div class="section-heading">
+        <h2>My assets</h2>
+        <select id="assetFilter">
+          <option value="all">All assets</option>
+          <option value="positive">Positive balance</option>
+        </select>
+      </div>
+
+      <div class="search">
+        <span>⌕</span>
+        <input id="assetSearch" placeholder="Search assets..."
+          value="${esc(state.search)}">
+      </div>
+
+      <div id="assetList">
+        ${renderAssetList()}
+      </div>
+    </section>
+  `);
+}
+
+function renderAssetList() {
+  let assets = state.assets.filter(a =>
+    a.symbol.toLowerCase().includes(state.search.toLowerCase()) ||
+    String(a.name).toLowerCase().includes(state.search.toLowerCase())
+  );
+
+  if ($('#assetFilter')?.value === 'positive') {
+    assets = assets.filter(a => a.amount > 0);
+  }
+
+  if (!assets.length) {
+    return `<div class="empty">No assets found.</div>`;
+  }
+
+  return assets.map(assetRow).join('');
+}
+
+function depositPage() {
+  shell('Deposit', `
+    <p class="description">
+      If you don't have enough funds or want to top up your asset balance,
+      you can do it in these ways:
+    </p>
+
+    <div class="deposit-options">
+      <button class="option" data-go="deposit-crypto">
+        <div class="option-icon">◉</div>
+        <div><strong>Deposit Crypto</strong>
+          <small>Top up from other wallets</small></div>
+        <span>›</span>
+      </button>
+
+      <div class="or"><span></span>OR<span></span></div>
+
+      <button class="option" data-go="transfer">
+        <div class="option-icon">⟳</div>
+        <div><strong>Transfer</strong>
+          <small>Transfer between your balances</small></div>
+        <span>›</span>
+      </button>
+
+      <button class="option" data-go="bank">
+        <div class="option-icon">▤</div>
+        <div><strong>Deposit from bank card</strong>
+          <small>Card deposits are not configured</small></div>
+        <span>›</span>
+      </button>
+
+      <button class="option" data-go="p2p">
+        <div class="option-icon">P2P</div>
+        <div><strong>Buy on P2P Market</strong>
+          <small>Purchase from other users</small></div>
+        <span>›</span>
+      </button>
+    </div>
+  `);
+}
+
+function depositCryptoPage() {
+  const assets = state.assets.filter(a => a.symbol !== 'UNKNOWN');
+
+  shell('Asset to deposit', `
+    <div class="search">
+      <span>⌕</span>
+      <input id="depositSearch" placeholder="Start typing, for example, USDT">
+    </div>
+
+    <div id="depositAssets">
+      ${assets.length ? assets.map(a => `
+        <button class="deposit-asset" data-asset="${esc(a.symbol)}">
+          <div class="coin-logo">${logo(a)}</div>
+          <div><strong>${esc(a.symbol)}</strong>
+            <small>${number(a.amount)} ${esc(a.symbol)}</small></div>
+        </button>
+      `).join('') : '<div class="empty">No asset records available.</div>'}
+    </div>
+  `);
+}
+
+function depositNetworkPage() {
+  const a = state.asset;
+  if (!a) return depositCryptoPage();
+
+  shell('Deposit ' + esc(a.symbol), `
+    <p class="description">Select the deposit network.</p>
+
+    <div class="network-list">
+      ${['BEP20', 'TRC20', 'ERC20', 'SOLANA', 'CNG20'].map(c => `
+        <button class="network" data-chain="${c}">
+          <strong>${c}</strong><span>›</span>
+        </button>
+      `).join('')}
+    </div>
+
+    <p class="warning">
+      Only send ${esc(a.symbol)} using the selected network.
+      Sending through an unsupported network may result in lost funds.
+    </p>
+  `);
+}
+
+async function addressPage(chain) {
+  const a = state.asset;
+  shell('Deposit address', `
+    <p class="description">${esc(a.symbol)} · ${esc(chain)}</p>
+    <form id="addressForm">
+      <label>Customer ID</label>
+      <input name="customerId" placeholder="Enter customer ID" required>
+      <button class="primary">Generate address</button>
+    </form>
+    <div id="addressResult"></div>
+  `);
+
+  $('#addressForm').onsubmit = async e => {
+    e.preventDefault();
+    const out = $('#addressResult');
+    out.innerHTML = '<div class="empty">Generating address…</div>';
+
     try {
-      await api('login', Object.fromEntries(new FormData(event.target)));
-      render();
-    } catch (error) {
-      output.textContent = error.message;
+      const customerId = new FormData(e.target).get('customerId');
+      const d = await api(
+        'address?' + new URLSearchParams({chain, customerId})
+      );
+
+      const address = d.address || d.data?.address;
+
+      out.innerHTML = `
+        ${address ? `
+          <div class="address-card">
+            <h3>Your deposit address</h3>
+            <div class="qr" id="qr"></div>
+            <code>${esc(address)}</code>
+            <button class="primary" id="copyAddress">Copy address</button>
+          </div>
+        ` : `<div class="notice">${esc(JSON.stringify(d))}</div>`}
+      `;
+
+      if (address) {
+        new QRCode($('#qr'), {
+          text: address,
+          width: 190,
+          height: 190
+        });
+
+        $('#copyAddress').onclick = async () => {
+          await navigator.clipboard.writeText(address);
+          $('#copyAddress').textContent = 'Copied ✓';
+        };
+      }
+    } catch (x) {
+      out.innerHTML = `<div class="notice error">${esc(x.message)}</div>`;
     }
   };
 }
 
-const pages = {
-  home() {
-    $('#view').innerHTML = `
-      <div class="welcome"><div><p class="eyebrow">OVERVIEW</p><h1>Wallet dashboard</h1><p class="muted">Manage your iCoinGate wallet activity.</p></div></div>
-      <div class="grid-two">
-        ${card('Wallet balance', '<div id="balance-data"><p class="muted">Loading…</p></div>')}
-        ${card('Recent deposits', '<div id="deposit-data"><p class="muted">Loading…</p></div>')}
-      </div>`;
-    load($('#balance-data'), 'balance');
-    load($('#deposit-data'), 'deposits');
-  },
+function withdrawPage() {
+  shell('Withdraw', `
+    <p class="description">Withdraw crypto to an external wallet.</p>
+    <form id="withdrawForm">
+      <label>Network</label>
+      <select name="chain">
+        ${['BEP20','TRC20','ERC20','SOLANA','CNG20'].map(c =>
+          `<option>${c}</option>`).join('')}
+      </select>
 
-  wallet() {
-    $('#view').innerHTML = `
-      <div class="welcome"><div><p class="eyebrow">ASSETS</p><h1>My wallet</h1><p class="muted">View your available wallet balance.</p></div></div>
-      <div class="action-row"><a class="button-link primary" href="/deposit">Deposit</a><a class="button-link" href="/withdraw">Withdraw</a></div>
-      ${card('Balance details', '<div id="wallet-balance">Loading…</div>')}`;
-    load($('#wallet-balance'), 'balance');
-  },
+      <label>Asset</label>
+      <input name="token" placeholder="e.g. USDT" required>
 
-  history() {
-    $('#view').innerHTML = `
-      <div class="welcome"><div><p class="eyebrow">ACTIVITY</p><h1>Transaction history</h1><p class="muted">Review deposits and check withdrawal references.</p></div></div>
-      ${card('Deposit history', '<div id="history-deposits">Loading…</div>')}
-      ${card('Check withdrawal status', `
-        <form id="status-form" class="form-inline">
-          <input name="key" placeholder="Withdrawal reference / idempotency key" required>
-          <button class="primary" type="submit">Check status</button>
-        </form>
-        <div id="status-result"></div>`)}
-    `;
-    load($('#history-deposits'), 'deposits');
-    $('#status-form').onsubmit = event => {
-      event.preventDefault();
-      const key = event.target.key.value.trim();
-      load($('#status-result'), 'status/' + encodeURIComponent(key));
-    };
-  },
+      <label>Destination address</label>
+      <input name="toAddress" placeholder="Wallet address" required>
 
-  deposit() {
-    $('#view').innerHTML = `
-      <div class="welcome"><div><p class="eyebrow">ADD FUNDS</p><h1>Deposit crypto</h1><p class="muted">Generate a deposit address for the selected network.</p></div></div>
-      ${card('Generate deposit address', `
-        <form id="deposit-form" class="form">
-          ${chainSelect}
-          <label>Customer ID
-            <input name="customerId" placeholder="Enter customer ID" maxlength="64" required>
-          </label>
-          <button class="primary" type="submit">Generate address</button>
-        </form>
-        <div class="notice">Only send assets using the selected network. Sending funds on the wrong network may result in permanent loss.</div>
-        <div id="deposit-result"></div>
-        <div id="deposit-qr"></div>`)}
+      <label>Amount</label>
+      <input name="amount" type="number" step="any" min="0"
+        placeholder="Enter amount" required>
+
+      <label>Account password</label>
+      <input name="password" type="password" required>
+
+      <button class="primary">Review withdrawal</button>
+    </form>
+    <div id="withdrawResult"></div>
+  `);
+
+  $('#withdrawForm').onsubmit = async e => {
+    e.preventDefault();
+    const v = Object.fromEntries(new FormData(e.target));
+    v.token = v.token.trim().toUpperCase();
+    v.toAddress = v.toAddress.trim();
+    v.idempotencyKey = crypto.randomUUID();
+
+    $('#withdrawResult').innerHTML = `
+      <div class="address-card">
+        <h3>Confirm withdrawal</h3>
+        <p>${esc(v.amount)} ${esc(v.token)}</p>
+        <p>${esc(v.chain)}</p>
+        <code>${esc(v.toAddress)}</code>
+        <button class="primary" id="confirmWithdraw">Confirm withdrawal</button>
+      </div>
     `;
 
-    $('#deposit-form').onsubmit = async event => {
-      event.preventDefault();
-      const output = $('#deposit-result');
-      const qr = $('#deposit-qr');
-      output.innerHTML = '<p class="muted">Generating address…</p>';
-      qr.innerHTML = '';
-
+    $('#confirmWithdraw').onclick = async ev => {
+      ev.target.disabled = true;
       try {
-        const params = new URLSearchParams(new FormData(event.target));
-        const data = await api('address?' + params.toString());
-        const address = data.address || data.data?.address || data.depositAddress || data.data?.depositAddress;
-
-        output.innerHTML = show(data);
-        if (address) {
-          const addressBox = document.createElement('div');
-          addressBox.className = 'address-box';
-          addressBox.innerHTML = `<span class="muted">Deposit address</span><code>${esc(address)}</code><button type="button" id="copy-address">Copy address</button>`;
-          output.prepend(addressBox);
-
-          if (window.QRCode) new QRCode(qr, { text: address, width: 190, height: 190 });
-          $('#copy-address').onclick = async () => {
-            try {
-              await navigator.clipboard.writeText(address);
-              $('#copy-address').textContent = 'Copied';
-            } catch {
-              $('#copy-address').textContent = 'Copy unavailable';
-            }
-          };
-        }
-      } catch (error) {
-        output.innerHTML = `<p class="error">${esc(error.message)}</p>`;
+        const result = await api('withdraw', v);
+        $('#withdrawResult').innerHTML =
+          `<div class="notice">${esc(JSON.stringify(result))}</div>`;
+      } catch (x) {
+        $('#withdrawResult').innerHTML =
+          `<div class="notice error">${esc(x.message)}</div>`;
       }
     };
-  },
-
-  withdraw() {
-    let idempotencyKey = crypto.randomUUID();
-
-    $('#view').innerHTML = `
-      <div class="welcome"><div><p class="eyebrow">SEND FUNDS</p><h1>Withdraw crypto</h1><p class="muted">Review all details carefully before confirming.</p></div></div>
-      ${card('Withdrawal request', `
-        <form id="withdraw-form" class="form">
-          ${chainSelect}
-          <label>Coin
-            <input name="token" placeholder="Example: USDT" maxlength="12" required>
-          </label>
-          <label>Destination address
-            <input name="toAddress" placeholder="Paste destination wallet address" required>
-          </label>
-          <label>Amount
-            <input name="amount" inputmode="decimal" placeholder="0.00" required>
-          </label>
-          <label>App password
-            <input name="password" type="password" placeholder="Confirm your app password" required>
-          </label>
-          <button class="primary" type="submit">Review withdrawal</button>
-        </form>
-        <div id="withdraw-result"></div>`)}
-      ${card('Fees and limits', '<div id="withdraw-info">Loading…</div>')}
-    `;
-
-    load($('#withdraw-info'), 'withdraw-info');
-
-    $('#withdraw-form').onsubmit = event => {
-      event.preventDefault();
-      const values = Object.fromEntries(new FormData(event.target));
-      values.token = values.token.trim().toUpperCase();
-      values.toAddress = values.toAddress.trim();
-      values.idempotencyKey = idempotencyKey;
-
-      const output = $('#withdraw-result');
-      output.innerHTML = `
-        <div class="confirm-panel">
-          <h3>Confirm withdrawal details</h3>
-          <p><strong>Amount:</strong> ${esc(values.amount)} ${esc(values.token)}</p>
-          <p><strong>Network:</strong> ${esc(values.chain)}</p>
-          <p><strong>Destination:</strong> <code>${esc(values.toAddress)}</code></p>
-          <p class="muted">Reference: ${esc(idempotencyKey)}</p>
-          <button class="primary" id="confirm-withdraw" type="button">Confirm withdrawal</button>
-          <button id="cancel-withdraw" type="button">Cancel</button>
-        </div>`;
-
-      $('#cancel-withdraw').onclick = () => {
-        output.innerHTML = '';
-        idempotencyKey = crypto.randomUUID();
-      };
-
-      $('#confirm-withdraw').onclick = async buttonEvent => {
-        const button = buttonEvent.currentTarget;
-        button.disabled = true;
-        button.textContent = 'Submitting…';
-
-        try {
-          const result = await api('withdraw', values);
-          output.innerHTML = `<div class="success">Request response</div>${show(result)}<p class="muted">Reference: ${esc(idempotencyKey)}</p>`;
-          idempotencyKey = crypto.randomUUID();
-        } catch (error) {
-          output.innerHTML = `<p class="error">${esc(error.message)}</p><p class="muted">Reference: ${esc(idempotencyKey)}. Check status before retrying.</p>`;
-          button.disabled = false;
-          button.textContent = 'Confirm withdrawal';
-        }
-      };
-    };
-  },
-
-  trade() {
-    $('#view').innerHTML = `
-      <div class="welcome"><div><p class="eyebrow">MARKETS</p><h1>Trade & swap</h1><p class="muted">Spot trading will be available after market and order API integration.</p></div></div>
-      ${card('Trading', '<p class="muted">Trading is not connected yet. This page does not place orders or move funds.</p><button disabled>Buy</button> <button disabled>Sell</button> <button disabled>Swap</button>')}
-    `;
-  },
-
-  profile() {
-    $('#view').innerHTML = `
-      <div class="welcome"><div><p class="eyebrow">ACCOUNT</p><h1>Profile & settings</h1><p class="muted">Manage your web app session.</p></div></div>
-      ${card('Session', '<p>Signed in to the iCoinGate wallet dashboard.</p><button class="danger" id="logout">Sign out</button>')}
-    `;
-
-    $('#logout').onclick = async () => {
-      try {
-        await api('logout', {});
-        login();
-      } catch (error) {
-        alert(error.message);
-      }
-    };
-  }
-};
-
-const tabs = [
-  ['home', 'Home'],
-  ['wallet', 'Wallet'],
-  ['deposit', 'Deposit'],
-  ['withdraw', 'Withdraw'],
-  ['history', 'History'],
-  ['trade', 'Trade'],
-  ['profile', 'Profile']
-];
-
-function render() {
-  const path = location.pathname.slice(1);
-  const page = Object.hasOwn(pages, path) ? path : 'home';
-
-  $('#nav').innerHTML = tabs.map(([key, label]) =>
-    `<a href="/${key}" class="${key === page ? 'on' : ''}">${label}</a>`
-  ).join('');
-
-  pages[page]();
+  };
 }
 
-$('#theme').addEventListener('click', () => {
-  const light = document.documentElement.classList.toggle('light');
-  try { localStorage.setItem('icg-theme', light ? 'light' : 'dark'); } catch {}
+function login() {
+  $('#nav').style.display = 'none';
+  $('#view').innerHTML = `
+    <div class="login-page">
+      <div class="login-logo">iCoinGate</div>
+      <h1>Welcome back</h1>
+      <p>Sign in to your wallet account.</p>
+      <form id="loginForm">
+        <input type="password" name="password"
+          placeholder="Account password" required>
+        <button class="primary">Sign in</button>
+        <div id="loginError"></div>
+      </form>
+    </div>
+  `;
+
+  $('#loginForm').onsubmit = async e => {
+    e.preventDefault();
+    try {
+      await api('login', Object.fromEntries(new FormData(e.target)));
+      $('#nav').style.display = '';
+      await refreshBalance();
+      navigate('wallet');
+    } catch (x) {
+      $('#loginError').textContent = x.message;
+    }
+  };
+}
+
+function navigate(page) {
+  history.pushState({}, '', '/' + page);
+  render();
+}
+
+async function render() {
+  const page = location.pathname.slice(1) || 'wallet';
+
+  if (page !== 'login') {
+    try {
+      if (!state.balance) await refreshBalance();
+    } catch {}
+  }
+
+  $('#nav').querySelectorAll('a').forEach(a => {
+    a.classList.toggle('active', a.dataset.page === page ||
+      (page.startsWith('deposit') && a.dataset.page === 'wallet'));
+  });
+
+  $('#back').style.visibility =
+    ['wallet','home'].includes(page) ? 'hidden' : 'visible';
+
+  switch (page) {
+    case 'home':
+    case 'wallet': walletPage(); break;
+    case 'deposit': depositPage(); break;
+    case 'deposit-crypto': depositCryptoPage(); break;
+    case 'deposit-network': depositNetworkPage(); break;
+    case 'withdraw': withdrawPage(); break;
+    case 'trade': message('Trading will be available after market and order APIs are connected.'); break;
+    case 'p2p': message('P2P trading is not configured yet.'); break;
+    case 'transfer': message('Internal transfer is not configured yet.'); break;
+    case 'swap': message('Swap is not configured yet.'); break;
+    case 'bank': message('Bank card deposits are not configured yet.'); break;
+    case 'profile':
+      shell('Profile', `
+        <div class="option">
+          <strong>iCoinGate Account</strong>
+          <button id="logout" class="primary">Sign out</button>
+        </div>
+      `);
+      $('#logout').onclick = async () => {
+        await api('logout', {});
+        state.balance = null;
+        login();
+      };
+      break;
+    default: walletPage();
+  }
+}
+
+document.addEventListener('click', e => {
+  const go = e.target.closest('[data-go]');
+  if (go) {
+    navigate(go.dataset.go);
+    return;
+  }
+
+  const tab = e.target.closest('[data-tab]');
+  if (tab) {
+    state.tab = tab.dataset.tab;
+    walletPage();
+    return;
+  }
+
+  const asset = e.target.closest('[data-asset]');
+  if (asset) {
+    state.asset = state.assets.find(a => a.symbol === asset.dataset.asset);
+    navigate('deposit-network');
+    return;
+  }
+
+  const chain = e.target.closest('[data-chain]');
+  if (chain) {
+    state.depositChain = chain.dataset.chain;
+    addressPage(chain.dataset.chain);
+  }
 });
 
-try {
-  if (localStorage.getItem('icg-theme') === 'light') {
-    document.documentElement.classList.add('light');
+document.addEventListener('input', e => {
+  if (e.target.id === 'assetSearch') {
+    state.search = e.target.value;
+    $('#assetList').innerHTML = renderAssetList();
   }
-} catch {}
+
+  if (e.target.id === 'depositSearch') {
+    const q = e.target.value.toLowerCase();
+    $('#depositAssets').querySelectorAll('[data-asset]').forEach(el => {
+      el.style.display = el.dataset.asset.toLowerCase().includes(q)
+        ? '' : 'none';
+    });
+  }
+});
+
+document.addEventListener('change', e => {
+  if (e.target.id === 'assetFilter') {
+    $('#assetList').innerHTML = renderAssetList();
+  }
+});
+
+$('#back').onclick = () => history.back();
+$('#profileBtn').onclick = () => navigate('profile');
+
+document.addEventListener('click', e => {
+  const link = e.target.closest('a[href^="/"]');
+  if (!link) return;
+  e.preventDefault();
+  navigate(link.dataset.page || link.getAttribute('href').slice(1));
+});
 
 window.addEventListener('popstate', render);
 
-document.addEventListener('click', event => {
-  const link = event.target.closest('a[href^="/"]');
-  if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-  event.preventDefault();
-  history.pushState(null, '', link.getAttribute('href'));
-  render();
-});
-
-// Initial screen is the login page. The API will authenticate protected pages.
-login();
+render();
