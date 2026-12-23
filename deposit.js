@@ -1,12 +1,19 @@
 import { Router } from 'express';
-import { limit, sign, same, auth } from '../lib/security.js';
-import { call } from '../lib/api.js';
-import { chains } from '../lib/chains.js';
-const E = process.env;
+import { limit, auth } from './security.js';
+import { call } from './api.js';
+import { chains } from './chains.js';
+
 const router = Router();
-router.get('/address', auth, limit('addr',60), (q,s) => {
-  const {chain, customerId=''} = q.query;
-  if (!chains.includes(chain) || !/^[\w-]{1,64}$/.test(customerId)) return s.status(400).json({error:'Choose a network and a valid customer ID'});
-  call(s, `/v1/deposit-address?chain=${chain}&customerId=${customerId}`);
+
+router.get('/address', auth, limit('address', 60), (req, res) => {
+  const chain = String(req.query.chain || '').toUpperCase();
+  const customerId = String(req.query.customerId || '');
+
+  if (!chains.includes(chain) || !/^[\w-]{1,64}$/.test(customerId)) {
+    return res.status(400).json({ error: 'Choose a network and enter a valid customer ID.' });
+  }
+
+  return call(res, `/v1/deposit-address?chain=${encodeURIComponent(chain)}&customerId=${encodeURIComponent(customerId)}`);
 });
+
 export default router;
