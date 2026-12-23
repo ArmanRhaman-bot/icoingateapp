@@ -1,0 +1,10 @@
+import { Router } from 'express';
+import { limit, sign, same, auth } from '../lib/security.js';
+import { call } from '../lib/api.js';
+const E = process.env;
+const router = Router();
+router.get('/balance', auth, (q,s) => call(s, '/v1/balance'));
+router.get('/deposits', auth, (q,s) => call(s, '/v1/deposits?limit=20'));
+router.get('/withdraw-info', auth, (q,s) => call(s, '/v1/withdraw-info'));
+router.get('/status/:key', auth, (q,s) => call(s, '/v1/withdraw/' + encodeURIComponent(q.params.key)));
+export default router;
